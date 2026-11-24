@@ -11,3 +11,9 @@ $RECYCLE.BIN/
 *.tmp
 *.log
 .github-pages-publisher.json
+
+# Local Netlify folder
+.netlify
+node_modules/
+~$*
+
