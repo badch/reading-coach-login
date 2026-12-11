@@ -12,6 +12,12 @@
   let unsubscribeLive = null;
   let currentTab = 'feed'; // 'feed' | 'students'
   let isInitialLoad = true;
+  let feedDisplayLimit = 30;
+  let cloudFetchLimit = 200;
+  let cloudHasMore = false;
+  let isSheetsAutoSyncRunning = false;
+
+  const FEED_PAGE_SIZE = 30;
 
   // DOM 元素快取
   const badgeCloudStatus = document.getElementById('badge-cloud-status');
@@ -136,6 +142,86 @@
   const fbInputAuthDomain = document.getElementById('fb-input-authdomain');
   const btnSaveFirebaseConfig = document.getElementById('btn-save-firebase-config');
   const btnResetFirebaseConfig = document.getElementById('btn-reset-firebase-config');
+
+  // Google 試算表自動同步 Modal
+  const btnOpenSheetsModal = document.getElementById('btn-open-sheets-modal');
+  const sheetsStatusDot = document.getElementById('sheets-status-dot');
+  const sheetsModal = document.getElementById('sheets-modal');
+  const btnCloseSheetsModal = document.getElementById('btn-close-sheets-modal');
+  const btnCancelSheetsModal = document.getElementById('btn-cancel-sheets-modal');
+  const sheetsSyncBanner = document.getElementById('sheets-sync-banner');
+  const sheetsBannerDot = document.getElementById('sheets-banner-dot');
+  const sheetsBannerText = document.getElementById('sheets-banner-text');
+  const sheetsLastSyncText = document.getElementById('sheets-last-sync-text');
+  const btnCopyGasCode = document.getElementById('btn-copy-gas-code');
+  const sheetsInputWebhook = document.getElementById('sheets-input-webhook');
+  const sheetsInputSheetUrl = document.getElementById('sheets-input-sheeturl');
+  const btnOpenSheetLink = document.getElementById('btn-open-sheet-link');
+  const sheetsCbAutosync = document.getElementById('sheets-cb-autosync');
+  const btnSyncSheetsNow = document.getElementById('btn-sync-sheets-now');
+  const btnSaveSheetsConfig = document.getElementById('btn-save-sheets-config');
+
+  const GOOGLE_APPS_SCRIPT_CODE = `function doPost(e) {
+  try {
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+    var headers = ['紀錄ID', '作答時間', '班級', '座號', '學生姓名', '課文名稱', '正確率(%)', '星級', '正確字數', '漏讀字數', '贅字數', '總字數', '耗時(秒)', '學生朗讀內容'];
+    if (sheet.getLastRow() === 0) {
+      sheet.appendRow(headers);
+      sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#f3e8ff');
+      sheet.setFrozenRows(1);
+    }
+
+    var payload = JSON.parse(e.postData.contents);
+    var records = Array.isArray(payload.records) ? payload.records : (payload.record ? [payload.record] : [payload]);
+
+    var existingIds = {};
+    var lastRow = sheet.getLastRow();
+    if (lastRow > 1) {
+      var idValues = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+      for (var i = 0; i < idValues.length; i++) {
+        if (idValues[i][0]) existingIds[String(idValues[i][0])] = true;
+      }
+    }
+
+    var rowsToAdd = [];
+    for (var j = 0; j < records.length; j++) {
+      var r = records[j];
+      var recId = String(r.id || '');
+      if (recId && existingIds[recId]) continue;
+      if (recId) existingIds[recId] = true;
+
+      var timeStr = r.recordedAt ? Utilities.formatDate(new Date(r.recordedAt), 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss') : '';
+      rowsToAdd.push([
+        recId,
+        timeStr,
+        r.classId || '',
+        r.seatNum || '',
+        r.studentName || '',
+        r.articleTitle || '',
+        Number(r.accuracyRate) || 0,
+        Number(r.starRating) || 0,
+        Number(r.correctCount) || 0,
+        Number(r.missedCount) || 0,
+        Number(r.extraCount) || 0,
+        Number(r.totalChars) || 0,
+        Number(r.durationSeconds) || 0,
+        r.spokenText || ''
+      ]);
+    }
+
+    if (rowsToAdd.length > 0) {
+      sheet.getRange(lastRow + 1, 1, rowsToAdd.length, headers.length).setValues(rowsToAdd);
+    }
+
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: true, added: rowsToAdd.length, total: records.length }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: false, error: err.toString() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}`;
 
   // ========================================================
   // 0. 教師安全身分驗證與鎖定控制
@@ -292,13 +378,25 @@
   }
 
   // 啟動即時訂閱監聽
-  function startLiveSubscription() {
+  function startLiveSubscription(limitOverride) {
     if (unsubscribeLive && typeof unsubscribeLive === 'function') {
       try { unsubscribeLive(); } catch (e) {}
     }
 
+    if (limitOverride !== undefined) {
+      cloudFetchLimit = limitOverride;
+    }
+
+    updateSheetsStatusIndicator();
+    if (window.ReadingCoachFirebase.loadSheetsSyncConfigFromCloud) {
+      window.ReadingCoachFirebase.loadSheetsSyncConfigFromCloud().then(() => {
+        updateSheetsStatusIndicator();
+      });
+    }
+
     unsubscribeLive = window.ReadingCoachFirebase.subscribeAllRecords((records, meta) => {
       updateCloudConnectionBadge(meta ? meta.source : null);
+      cloudHasMore = !!(meta && meta.hasMore);
 
       // 若有新作答送達 (非首次載入且有新增 docChanges)
       if (!isInitialLoad && meta && meta.docChanges) {
@@ -313,17 +411,25 @@
       }
 
       rawRecords = records || [];
-      isInitialLoad = false;
+      if (meta && meta.source === 'cloud') {
+        isInitialLoad = false;
+        autoSyncUnsyncedRecordsToSheets(rawRecords);
+      } else if (meta && meta.source === 'local') {
+        isInitialLoad = false;
+      }
 
       updateFilterDropdownOptions();
-      applyFiltersAndRender();
-    });
+      applyFiltersAndRender(false);
+    }, { limit: cloudFetchLimit });
   }
 
   // 更新雲端連線狀態標籤
   function updateCloudConnectionBadge(source) {
     const isCloud = window.ReadingCoachFirebase.isFirebaseReady();
-    if (isCloud && source !== 'local_fallback') {
+    if (source === 'cache') {
+      badgeCloudStatus.className = 'inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-50 text-sky-800 border border-sky-200 shadow-2xs';
+      badgeCloudStatus.innerHTML = '<span class="w-2 h-2 rounded-full bg-sky-500 animate-pulse mr-1.5"></span><span class="hidden sm:inline">快取秒開 • 雲端同步中</span><span class="sm:hidden">同步中</span>';
+    } else if (isCloud && source !== 'local_fallback') {
       badgeCloudStatus.className = 'inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 shadow-2xs';
       badgeCloudStatus.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse mr-1.5"></span><span class="hidden sm:inline">Cloud Firestore 即時連線中</span><span class="sm:hidden">雲端即時</span>';
     } else {
@@ -420,7 +526,10 @@
   }
 
   // 套用所有篩選條件並重新渲染
-  function applyFiltersAndRender() {
+  function applyFiltersAndRender(resetPagination = true) {
+    if (resetPagination !== false) {
+      feedDisplayLimit = FEED_PAGE_SIZE;
+    }
     const selectedClass = filterClass.value;
     const selectedArticle = filterArticle.value;
     const selectedGrade = filterGrade.value;
@@ -591,7 +700,10 @@
 
     recordsFeedContainer.innerHTML = '';
 
-    records.forEach(r => {
+    const visibleRecords = records.slice(0, feedDisplayLimit);
+    const fragment = document.createDocumentFragment();
+
+    visibleRecords.forEach(r => {
       const card = document.createElement('div');
       card.className = 'bg-white rounded-2xl p-4 sm:p-5 border border-slate-200/90 shadow-2xs hover:border-purple-200 hover:shadow-xs transition flex flex-col md:flex-row md:items-center justify-between gap-4';
 
@@ -689,32 +801,35 @@
         </div>
       `;
 
-      recordsFeedContainer.appendChild(card);
+      fragment.appendChild(card);
     });
 
-    // 綁定卡片按鈕事件
-    recordsFeedContainer.querySelectorAll('.btn-inspect-record').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const id = e.currentTarget.getAttribute('data-id');
-        openDiagnosticModal(id);
-      });
-    });
+    // 分頁載入更多按鈕 / 載入全部雲端紀錄按鈕
+    if (records.length > feedDisplayLimit || cloudHasMore) {
+      const footerWrap = document.createElement('div');
+      footerWrap.className = 'flex flex-wrap items-center justify-center gap-3 pt-2';
 
-    recordsFeedContainer.querySelectorAll('.btn-inspect-student').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const studentUid = e.currentTarget.getAttribute('data-student');
-        openStudentHistoryModal(studentUid);
-      });
-    });
+      if (records.length > feedDisplayLimit) {
+        const remaining = records.length - feedDisplayLimit;
+        const btnMore = document.createElement('button');
+        btnMore.type = 'button';
+        btnMore.className = 'btn-load-more-feed px-4 py-2 bg-white hover:bg-purple-50 text-purple-700 border border-purple-200 rounded-xl text-xs font-bold shadow-2xs transition';
+        btnMore.textContent = `顯示更多紀錄（尚餘 ${remaining} 筆）`;
+        footerWrap.appendChild(btnMore);
+      }
 
-    recordsFeedContainer.querySelectorAll('.btn-delete-record').forEach(btn => {
-      btn.addEventListener('click', async (e) => {
-        const id = e.currentTarget.getAttribute('data-id');
-        if (confirm('確定要刪除這筆學生的作答紀錄嗎？（刪除後無法復原）')) {
-          await window.ReadingCoachFirebase.deleteReadingRecord(id);
-        }
-      });
-    });
+      if (cloudHasMore && cloudFetchLimit !== 'all') {
+        const btnLoadAllCloud = document.createElement('button');
+        btnLoadAllCloud.type = 'button';
+        btnLoadAllCloud.className = 'btn-load-all-cloud px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition';
+        btnLoadAllCloud.textContent = `目前預設載入最新 ${cloudFetchLimit} 筆，點此載入雲端全部歷史紀錄`;
+        footerWrap.appendChild(btnLoadAllCloud);
+      }
+
+      fragment.appendChild(footerWrap);
+    }
+
+    recordsFeedContainer.appendChild(fragment);
   }
 
   // ========================================================
@@ -761,6 +876,8 @@
     }
 
     studentsGridContainer.innerHTML = '';
+
+    const studentFrag = document.createDocumentFragment();
 
     studentList.forEach(student => {
       const recs = student.records;
@@ -832,16 +949,10 @@
         </button>
       `;
 
-      studentsGridContainer.appendChild(card);
+      studentFrag.appendChild(card);
     });
 
-    // 綁定展開歷程按鈕
-    studentsGridContainer.querySelectorAll('.btn-open-student-history').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const studentUid = e.currentTarget.getAttribute('data-student');
-        openStudentHistoryModal(studentUid);
-      });
-    });
+    studentsGridContainer.appendChild(studentFrag);
   }
 
   // ========================================================
@@ -1041,6 +1152,172 @@
   }
 
   // ========================================================
+  // 7.5 Google 試算表自動同步邏輯
+  // ========================================================
+  function updateSheetsStatusIndicator() {
+    if (!window.ReadingCoachFirebase || !window.ReadingCoachFirebase.getSheetsSyncConfig) return;
+    const cfg = window.ReadingCoachFirebase.getSheetsSyncConfig();
+    const isActive = !!(cfg.enabled && cfg.webhookUrl);
+
+    if (sheetsStatusDot) {
+      sheetsStatusDot.className = isActive
+        ? 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse mr-1.5'
+        : 'w-2 h-2 rounded-full bg-slate-300 mr-1.5';
+    }
+    if (sheetsBannerDot && sheetsBannerText) {
+      if (isActive) {
+        sheetsSyncBanner.className = 'p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs flex items-center justify-between';
+        sheetsBannerDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse';
+        sheetsBannerText.textContent = '自動同步已啟用（有新資料時自動寫入）';
+      } else if (cfg.webhookUrl) {
+        sheetsSyncBanner.className = 'p-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center justify-between';
+        sheetsBannerDot.className = 'w-2.5 h-2.5 rounded-full bg-amber-500';
+        sheetsBannerText.textContent = '已填寫網址，但尚未勾選自動同步';
+      } else {
+        sheetsSyncBanner.className = 'p-3 rounded-2xl bg-slate-50 border border-slate-200 text-slate-700 text-xs flex items-center justify-between';
+        sheetsBannerDot.className = 'w-2.5 h-2.5 rounded-full bg-slate-400';
+        sheetsBannerText.textContent = '尚未設定自動同步';
+      }
+    }
+    if (sheetsLastSyncText) {
+      sheetsLastSyncText.textContent = cfg.lastSyncAt
+        ? `上次同步：${formatRelativeTime(cfg.lastSyncAt)}`
+        : '';
+    }
+  }
+
+  async function autoSyncUnsyncedRecordsToSheets(records) {
+    if (isSheetsAutoSyncRunning) return;
+    if (!records || records.length === 0) return;
+    if (!window.ReadingCoachFirebase || !window.ReadingCoachFirebase.getSheetsSyncConfig) return;
+
+    const cfg = window.ReadingCoachFirebase.getSheetsSyncConfig();
+    if (!cfg.enabled || !cfg.webhookUrl) return;
+
+    const unsynced = window.ReadingCoachFirebase.getUnsyncedRecords(records);
+    if (!unsynced || unsynced.length === 0) return;
+
+    isSheetsAutoSyncRunning = true;
+    try {
+      const res = await window.ReadingCoachFirebase.syncRecordsToGoogleSheets(unsynced);
+      if (res && res.success) {
+        updateSheetsStatusIndicator();
+        console.log(`📊 已自動同步 ${unsynced.length} 筆作答資料至 Google 試算表`);
+      }
+    } catch (err) {
+      console.warn('自動同步 Google 試算表異常：', err);
+    } finally {
+      isSheetsAutoSyncRunning = false;
+    }
+  }
+
+  function openSheetsModal() {
+    if (!sheetsModal) return;
+    const cfg = window.ReadingCoachFirebase.getSheetsSyncConfig();
+    if (sheetsInputWebhook) sheetsInputWebhook.value = cfg.webhookUrl || '';
+    if (sheetsInputSheetUrl) sheetsInputSheetUrl.value = cfg.sheetUrl || '';
+    if (sheetsCbAutosync) sheetsCbAutosync.checked = cfg.webhookUrl ? !!cfg.enabled : true;
+
+    if (btnOpenSheetLink) {
+      if (cfg.sheetUrl) {
+        btnOpenSheetLink.href = cfg.sheetUrl;
+        btnOpenSheetLink.classList.remove('hidden');
+      } else {
+        btnOpenSheetLink.classList.add('hidden');
+      }
+    }
+
+    updateSheetsStatusIndicator();
+    sheetsModal.classList.remove('hidden');
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  function closeSheetsModal() {
+    if (sheetsModal) sheetsModal.classList.add('hidden');
+  }
+
+  async function handleCopyGasCode() {
+    try {
+      await navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_CODE);
+      const orig = btnCopyGasCode.innerHTML;
+      btnCopyGasCode.textContent = '✅ 已複製程式碼！';
+      setTimeout(() => {
+        btnCopyGasCode.innerHTML = orig;
+        if (window.lucide) window.lucide.createIcons();
+      }, 2000);
+    } catch (e) {
+      prompt('請手動複製以下 Apps Script 程式碼：', GOOGLE_APPS_SCRIPT_CODE);
+    }
+  }
+
+  async function handleSaveSheetsConfig() {
+    const webhookUrl = (sheetsInputWebhook ? sheetsInputWebhook.value : '').trim();
+    const sheetUrl = (sheetsInputSheetUrl ? sheetsInputSheetUrl.value : '').trim();
+    const enabled = sheetsCbAutosync ? sheetsCbAutosync.checked : true;
+
+    if (enabled && !webhookUrl) {
+      alert('請先貼上 Google Apps Script 的「網頁應用程式網址」！');
+      if (sheetsInputWebhook) sheetsInputWebhook.focus();
+      return;
+    }
+
+    if (webhookUrl && !webhookUrl.startsWith('https://script.google.com/')) {
+      if (!confirm('這個網址看起來不是標準的 Google Apps Script 網址 (https://script.google.com/...)，確定要儲存嗎？')) {
+        return;
+      }
+    }
+
+    btnSaveSheetsConfig.disabled = true;
+    btnSaveSheetsConfig.textContent = '儲存中...';
+    try {
+      await window.ReadingCoachFirebase.saveSheetsSyncConfig({ webhookUrl, sheetUrl, enabled });
+      updateSheetsStatusIndicator();
+      closeSheetsModal();
+
+      if (enabled && webhookUrl && rawRecords.length > 0) {
+        autoSyncUnsyncedRecordsToSheets(rawRecords);
+      }
+      alert('Google 試算表自動同步設定已儲存！');
+    } finally {
+      btnSaveSheetsConfig.disabled = false;
+      btnSaveSheetsConfig.textContent = '儲存並啟用';
+    }
+  }
+
+  async function handleSyncSheetsNow() {
+    const webhookUrl = (sheetsInputWebhook ? sheetsInputWebhook.value : '').trim();
+    if (!webhookUrl) {
+      alert('請先貼上 Google Apps Script 網頁應用程式網址！');
+      if (sheetsInputWebhook) sheetsInputWebhook.focus();
+      return;
+    }
+
+    const targetRecords = filteredRecords.length > 0 ? filteredRecords : rawRecords;
+    if (targetRecords.length === 0) {
+      alert('目前沒有可同步的作答紀錄。');
+      return;
+    }
+
+    const origHtml = btnSyncSheetsNow.innerHTML;
+    btnSyncSheetsNow.disabled = true;
+    btnSyncSheetsNow.textContent = `同步 ${targetRecords.length} 筆中...`;
+
+    try {
+      const res = await window.ReadingCoachFirebase.syncRecordsToGoogleSheets(targetRecords, { webhookUrl });
+      if (res.success) {
+        updateSheetsStatusIndicator();
+        alert(`✅ 同步完成！已傳送 ${res.total} 筆紀錄至 Google 試算表（新增 ${res.added} 筆，重複紀錄已自動略過）。`);
+      } else {
+        alert('❌ 同步失敗：' + (res.error || '請檢查網址與 Apps Script 部署權限（需設為「任何人」）'));
+      }
+    } finally {
+      btnSyncSheetsNow.disabled = false;
+      btnSyncSheetsNow.innerHTML = origHtml;
+      if (window.lucide) window.lucide.createIcons();
+    }
+  }
+
+  // ========================================================
   // 8. 事件監聽綁定
   // ========================================================
   function setupEventListeners() {
@@ -1089,6 +1366,7 @@
       sectionViewFeed.classList.remove('hidden');
       sectionViewStudents.classList.add('hidden');
       renderRecordsFeed(filteredRecords);
+      if (window.lucide) window.lucide.createIcons();
     });
 
     tabBtnStudents.addEventListener('click', () => {
@@ -1098,7 +1376,52 @@
       sectionViewStudents.classList.remove('hidden');
       sectionViewFeed.classList.add('hidden');
       renderStudentsMatrix(filteredRecords);
+      if (window.lucide) window.lucide.createIcons();
     });
+
+    // 事件委派：流水帳卡片操作與分頁載入
+    if (recordsFeedContainer) {
+      recordsFeedContainer.addEventListener('click', async (e) => {
+        const btnInspect = e.target.closest('.btn-inspect-record');
+        if (btnInspect) {
+          openDiagnosticModal(btnInspect.getAttribute('data-id'));
+          return;
+        }
+        const btnStudent = e.target.closest('.btn-inspect-student');
+        if (btnStudent) {
+          openStudentHistoryModal(btnStudent.getAttribute('data-student'));
+          return;
+        }
+        const btnDelete = e.target.closest('.btn-delete-record');
+        if (btnDelete) {
+          const id = btnDelete.getAttribute('data-id');
+          if (confirm('確定要刪除這筆學生的作答紀錄嗎？（刪除後無法復原）')) {
+            await window.ReadingCoachFirebase.deleteReadingRecord(id);
+          }
+          return;
+        }
+        if (e.target.closest('.btn-load-more-feed')) {
+          feedDisplayLimit += FEED_PAGE_SIZE;
+          renderRecordsFeed(filteredRecords);
+          if (window.lucide) window.lucide.createIcons();
+          return;
+        }
+        if (e.target.closest('.btn-load-all-cloud')) {
+          startLiveSubscription('all');
+          return;
+        }
+      });
+    }
+
+    // 事件委派：學生歷程卡片按鈕
+    if (studentsGridContainer) {
+      studentsGridContainer.addEventListener('click', (e) => {
+        const btn = e.target.closest('.btn-open-student-history');
+        if (btn) {
+          openStudentHistoryModal(btn.getAttribute('data-student'));
+        }
+      });
+    }
 
     // 診斷 Modal
     btnCloseDiagnosticModal.addEventListener('click', closeDiagnosticModal);
@@ -1118,6 +1441,14 @@
     btnCloseFirebaseModal.addEventListener('click', closeFirebaseModal);
     btnSaveFirebaseConfig.addEventListener('click', handleSaveFirebaseConfig);
     btnResetFirebaseConfig.addEventListener('click', handleResetFirebaseConfig);
+
+    // Google 試算表自動同步 Modal
+    if (btnOpenSheetsModal) btnOpenSheetsModal.addEventListener('click', openSheetsModal);
+    if (btnCloseSheetsModal) btnCloseSheetsModal.addEventListener('click', closeSheetsModal);
+    if (btnCancelSheetsModal) btnCancelSheetsModal.addEventListener('click', closeSheetsModal);
+    if (btnCopyGasCode) btnCopyGasCode.addEventListener('click', handleCopyGasCode);
+    if (btnSaveSheetsConfig) btnSaveSheetsConfig.addEventListener('click', handleSaveSheetsConfig);
+    if (btnSyncSheetsNow) btnSyncSheetsNow.addEventListener('click', handleSyncSheetsNow);
 
     // 教師驗證表單
     if (formTeacherLogin) {

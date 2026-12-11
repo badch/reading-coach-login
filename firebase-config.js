@@ -19,11 +19,14 @@
   const STORAGE_KEY_STUDENT = 'reading_coach_current_student';
   const STORAGE_KEY_LOCAL_SCORES = 'reading_coach_local_records';
   const STORAGE_KEY_CLOUD_SAMPLES_CACHE = 'reading_coach_cloud_samples_cache_v1';
+  const STORAGE_KEY_SHEETS_SYNC = 'reading_coach_sheets_sync_v1';
+  const STORAGE_KEY_SHEETS_SYNCED_IDS = 'reading_coach_sheets_synced_ids_v1';
 
   let firebaseApp = null;
   let firestoreDb = null;
   let firebaseAuth = null;
   let isFirebaseReady = false;
+  let isPersistenceAttempted = false;
 
   // 取得有效配置（優先從 localStorage，次之為程式碼預設）
   function getEffectiveConfig() {
@@ -59,9 +62,18 @@
           firebaseApp = firebase.app();
         }
         firestoreDb = firebase.firestore();
+        if (!isPersistenceAttempted && firestoreDb && typeof firestoreDb.enablePersistence === 'function') {
+          isPersistenceAttempted = true;
+          firestoreDb.enablePersistence({ synchronizeTabs: true }).catch((err) => {
+            if (err && err.code !== 'failed-precondition' && err.code !== 'unimplemented') {
+              console.warn('Firestore 離線快取啟用略過：', err.code || err.message);
+            }
+          });
+        }
         firebaseAuth = firebase.auth();
         isFirebaseReady = true;
         console.log('✅ Firebase 初始化成功，專案：', config.projectId);
+        loadSheetsSyncConfigFromCloud();
         return true;
       }
     } catch (err) {
@@ -224,7 +236,15 @@
     // 1. 一律同步存一份到本機快取
     saveLocalRecord(record);
 
-    // 2. 若 Firebase 連線正常，同步寫入 Cloud Firestore
+    // 2. 若已設定 Google 試算表自動同步，背景即時推播一筆
+    const sheetsCfg = getSheetsSyncConfig();
+    if (sheetsCfg.enabled && sheetsCfg.webhookUrl) {
+      syncRecordsToGoogleSheets([record]).catch((err) => {
+        console.warn('背景自動同步 Google 試算表失敗：', err);
+      });
+    }
+
+    // 3. 若 Firebase 連線正常，同步寫入 Cloud Firestore
     if (isFirebaseReady && firestoreDb) {
       try {
         await firestoreDb.collection('reading_records').doc(record.id).set(record);
@@ -316,17 +336,33 @@
     return local;
   }
 
-  // 即時監聽所有學生作答紀錄 (Firestore onSnapshot + 本機事件回呼)
+  // 即時監聽所有學生作答紀錄 (快取優先秒開 + Firestore onSnapshot 增量更新)
   function subscribeAllRecords(callback, options = {}) {
     const classId = options.classId && options.classId !== 'all' ? options.classId.trim() : null;
+    const maxLimit = options.limit === 'all' || options.limit === 0 ? 0 : (Number(options.limit) || 200);
+
+    // 1. 先立即回傳本機快取資料，讓教師看板秒開不卡頓
+    const cachedRecords = getLocalRecords()
+      .filter(r => !classId || r.classId === classId)
+      .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+    if (cachedRecords.length > 0 && typeof callback === 'function') {
+      callback(maxLimit > 0 ? cachedRecords.slice(0, maxLimit) : cachedRecords, {
+        isFirst: true,
+        source: isFirebaseReady && firestoreDb ? 'cache' : 'local'
+      });
+    }
 
     if (!isFirebaseReady || !firestoreDb) {
-      const initial = getLocalRecords().filter(r => !classId || r.classId === classId);
-      if (typeof callback === 'function') callback(initial, { isFirst: true, source: 'local' });
+      if (cachedRecords.length === 0 && typeof callback === 'function') {
+        callback([], { isFirst: true, source: 'local' });
+      }
 
       const onStorage = (e) => {
         if (e.key === STORAGE_KEY_LOCAL_SCORES) {
-          const updated = getLocalRecords().filter(r => !classId || r.classId === classId);
+          const updated = getLocalRecords()
+            .filter(r => !classId || r.classId === classId)
+            .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
           if (typeof callback === 'function') callback(updated, { isFirst: false, source: 'local' });
         }
       };
@@ -338,6 +374,11 @@
       let query = firestoreDb.collection('reading_records');
       if (classId) {
         query = query.where('classId', '==', classId);
+      } else {
+        query = query.orderBy('timestamp', 'desc');
+      }
+      if (maxLimit > 0) {
+        query = query.limit(maxLimit);
       }
 
       let isFirst = true;
@@ -355,7 +396,12 @@
         } catch (e) {}
 
         if (typeof callback === 'function') {
-          callback(results, { isFirst, docChanges: snapshot.docChanges ? snapshot.docChanges() : [], source: 'cloud' });
+          callback(results, {
+            isFirst,
+            docChanges: snapshot.docChanges ? snapshot.docChanges() : [],
+            source: 'cloud',
+            hasMore: maxLimit > 0 && results.length >= maxLimit
+          });
         }
         isFirst = false;
       }, (err) => {
@@ -466,6 +512,191 @@
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  }
+
+  // ==========================================
+  // --- Google 試算表自動同步 (Apps Script Webhook) ---
+  // ==========================================
+
+  function getSheetsSyncConfig() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_SHEETS_SYNC);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          webhookUrl: (parsed.webhookUrl || '').trim(),
+          sheetUrl: (parsed.sheetUrl || '').trim(),
+          enabled: !!parsed.enabled,
+          lastSyncAt: parsed.lastSyncAt || null,
+          lastSyncCount: parsed.lastSyncCount || 0
+        };
+      }
+    } catch (e) {}
+    return { webhookUrl: '', sheetUrl: '', enabled: false, lastSyncAt: null, lastSyncCount: 0 };
+  }
+
+  async function saveSheetsSyncConfig(cfg) {
+    const prev = getSheetsSyncConfig();
+    const next = {
+      webhookUrl: (cfg && cfg.webhookUrl !== undefined ? cfg.webhookUrl : prev.webhookUrl).trim(),
+      sheetUrl: (cfg && cfg.sheetUrl !== undefined ? cfg.sheetUrl : prev.sheetUrl).trim(),
+      enabled: cfg && cfg.enabled !== undefined ? !!cfg.enabled : prev.enabled,
+      lastSyncAt: cfg && cfg.lastSyncAt !== undefined ? cfg.lastSyncAt : prev.lastSyncAt,
+      lastSyncCount: cfg && cfg.lastSyncCount !== undefined ? cfg.lastSyncCount : prev.lastSyncCount,
+      updatedAt: new Date().toISOString()
+    };
+
+    try {
+      localStorage.setItem(STORAGE_KEY_SHEETS_SYNC, JSON.stringify(next));
+    } catch (e) {}
+
+    if (isFirebaseReady && firestoreDb) {
+      try {
+        await firestoreDb.collection('app_settings').doc('google_sheets_sync').set({
+          webhookUrl: next.webhookUrl,
+          sheetUrl: next.sheetUrl,
+          enabled: next.enabled,
+          updatedAt: next.updatedAt
+        }, { merge: true });
+      } catch (err) {
+        console.warn('儲存 Google 試算表設定到雲端失敗（僅本機生效）：', err.message || err);
+      }
+    }
+    return next;
+  }
+
+  async function loadSheetsSyncConfigFromCloud() {
+    if (!isFirebaseReady || !firestoreDb) return getSheetsSyncConfig();
+    try {
+      const doc = await firestoreDb.collection('app_settings').doc('google_sheets_sync').get();
+      if (doc.exists) {
+        const data = doc.data() || {};
+        const local = getSheetsSyncConfig();
+        const merged = {
+          webhookUrl: (data.webhookUrl || local.webhookUrl || '').trim(),
+          sheetUrl: (data.sheetUrl || local.sheetUrl || '').trim(),
+          enabled: data.enabled !== undefined ? !!data.enabled : local.enabled,
+          lastSyncAt: local.lastSyncAt,
+          lastSyncCount: local.lastSyncCount
+        };
+        try {
+          localStorage.setItem(STORAGE_KEY_SHEETS_SYNC, JSON.stringify(merged));
+        } catch (e) {}
+        return merged;
+      }
+    } catch (err) {
+      console.warn('讀取雲端 Google 試算表設定略過：', err.message || err);
+    }
+    return getSheetsSyncConfig();
+  }
+
+  function getSyncedRecordIdsSet() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_SHEETS_SYNCED_IDS);
+      return new Set(raw ? JSON.parse(raw) : []);
+    } catch (e) {
+      return new Set();
+    }
+  }
+
+  function markRecordIdsSynced(ids) {
+    if (!ids || !ids.length) return;
+    try {
+      const set = getSyncedRecordIdsSet();
+      ids.forEach(id => { if (id) set.add(String(id)); });
+      const arr = Array.from(set).slice(-1500);
+      localStorage.setItem(STORAGE_KEY_SHEETS_SYNCED_IDS, JSON.stringify(arr));
+    } catch (e) {}
+  }
+
+  function getUnsyncedRecords(records) {
+    if (!Array.isArray(records) || records.length === 0) return [];
+    const synced = getSyncedRecordIdsSet();
+    return records.filter(r => r && r.id && !synced.has(String(r.id)));
+  }
+
+  async function syncRecordsToGoogleSheets(records, options = {}) {
+    const cfg = getSheetsSyncConfig();
+    const webhookUrl = (options.webhookUrl || cfg.webhookUrl || '').trim();
+    if (!webhookUrl) {
+      return { success: false, reason: 'missing_webhook', error: '尚未設定 Google Apps Script 網址' };
+    }
+    if (!Array.isArray(records) || records.length === 0) {
+      return { success: true, added: 0, total: 0 };
+    }
+
+    const payloadRecords = records.map(r => ({
+      id: r.id || '',
+      recordedAt: r.recordedAt || (r.timestamp ? new Date(r.timestamp).toISOString() : ''),
+      classId: r.classId || '',
+      seatNum: r.seatNum || '',
+      studentName: r.studentName || '',
+      articleTitle: r.articleTitle || '',
+      accuracyRate: Number(r.accuracyRate) || 0,
+      starRating: Number(r.starRating) || 0,
+      correctCount: Number(r.correctCount) || 0,
+      missedCount: Number(r.missedCount) || 0,
+      extraCount: Number(r.extraCount) || 0,
+      totalChars: Number(r.totalChars) || 0,
+      durationSeconds: Number(r.durationSeconds) || 0,
+      spokenText: r.spokenText || ''
+    }));
+
+    const body = JSON.stringify({ records: payloadRecords });
+
+    try {
+      const res = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body
+      });
+
+      let resultData = { ok: true, added: payloadRecords.length };
+      try {
+        const text = await res.text();
+        if (text) {
+          const parsed = JSON.parse(text);
+          if (parsed && parsed.ok === false) {
+            return { success: false, error: parsed.error || 'Apps Script 回傳錯誤' };
+          }
+          resultData = parsed;
+        }
+      } catch (parseErr) {}
+
+      if (options.markSynced !== false) {
+        markRecordIdsSynced(payloadRecords.map(r => r.id));
+        await saveSheetsSyncConfig({
+          lastSyncAt: new Date().toISOString(),
+          lastSyncCount: payloadRecords.length
+        });
+      }
+
+      return {
+        success: true,
+        added: resultData.added !== undefined ? resultData.added : payloadRecords.length,
+        total: payloadRecords.length
+      };
+    } catch (err) {
+      // 若瀏覽器阻擋讀取跨網域回應，嘗試以 no-cors 送出
+      try {
+        await fetch(webhookUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body
+        });
+        if (options.markSynced !== false) {
+          markRecordIdsSynced(payloadRecords.map(r => r.id));
+          await saveSheetsSyncConfig({
+            lastSyncAt: new Date().toISOString(),
+            lastSyncCount: payloadRecords.length
+          });
+        }
+        return { success: true, added: payloadRecords.length, total: payloadRecords.length, opaque: true };
+      } catch (err2) {
+        return { success: false, error: err2.message || err.message || '連線失敗' };
+      }
+    }
   }
 
   // 雲端教材同步：發布全班課文教材到 Firestore
@@ -668,6 +899,11 @@
     clearAllRecords,
     getLocalRecords,
     exportRecordsToCsv,
+    getSheetsSyncConfig,
+    saveSheetsSyncConfig,
+    loadSheetsSyncConfigFromCloud,
+    getUnsyncedRecords,
+    syncRecordsToGoogleSheets,
     publishClassMaterials,
     fetchClassMaterials,
     subscribeCloudSamples,
